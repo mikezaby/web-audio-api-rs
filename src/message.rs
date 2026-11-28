@@ -182,6 +182,12 @@ impl ControlSender {
         lock_queue(&self.shared).push_back(msg);
         Ok(())
     }
+
+    /// Holds the queue, as a sender does in the middle of a send
+    #[cfg(test)]
+    pub(crate) fn hold_queue(&self) -> MutexGuard<'_, VecDeque<ControlMessage>> {
+        lock_queue(&self.shared)
+    }
 }
 
 impl ControlReceiver {
@@ -195,6 +201,16 @@ impl ControlReceiver {
                 Err(TryLockError::WouldBlock) => return None,
             };
             std::mem::swap(&mut *queue, taken);
+        }
+        taken.pop_front()
+    }
+
+    /// The oldest message, or none while there is none, waiting for a sender holding the queue:
+    /// for an offline render, which has no deadline
+    pub(crate) fn recv(&mut self) -> Option<ControlMessage> {
+        let taken = self.taken.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if taken.is_empty() {
+            std::mem::swap(&mut *lock_queue(&self.shared), taken);
         }
         taken.pop_front()
     }

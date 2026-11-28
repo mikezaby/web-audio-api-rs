@@ -675,6 +675,45 @@ mod tests {
     fn require_send_sync<T: Send + Sync>(_: T) {}
 
     #[test]
+    fn test_resume_waits_for_a_sender_holding_the_queue() {
+        use futures::executor;
+        use futures::join;
+        use futures::FutureExt as _;
+        use std::time::Duration;
+
+        let context = Arc::new(OfflineAudioContext::new(1, 512, 44_100.));
+        let context_clone = Arc::clone(&context);
+
+        let suspend_promise = context.suspend(128. / 44_100.).then(|_| async move {
+            let mut src = context_clone.create_constant_source();
+            src.connect(&context_clone.destination());
+            src.start();
+
+            // a sender in the middle of a send as the render resumes
+            let sender = context_clone.base().lock_control_msg_sender().clone();
+            let (held, holding) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _queue = sender.hold_queue();
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            });
+            holding.recv().unwrap();
+
+            context_clone.resume().await;
+        });
+
+        let render_promise = context.start_rendering();
+
+        let buffer = executor::block_on(async move { join!(suspend_promise, render_promise).1 });
+
+        assert_float_eq!(
+            buffer.get_channel_data(0)[128..],
+            &[1.; 384][..],
+            abs_all <= 0.
+        );
+    }
+
+    #[test]
     fn test_all_futures_thread_safe() {
         let context = OfflineAudioContext::new(2, 555, 44_100.);
 

@@ -120,9 +120,17 @@ impl RenderThread {
     }
 
     /// Handle every pending control message, offline rendering applies them all at once
+    ///
+    /// It waits for a sender holding the queue, as an offline render has no deadline: a message
+    /// sent while it was suspended is applied before the next quantum, as a render quantum takes
+    /// the whole control message queue first (Web Audio "Rendering an Audio Graph").
     #[inline(always)]
     fn handle_control_messages(&mut self) {
-        self.handle_control_messages_up_to(usize::MAX);
+        while let Some(msg) = self.receiver.as_mut().and_then(ControlReceiver::recv) {
+            if self.handle_control_message(msg).is_break() {
+                return;
+            }
+        }
     }
 
     #[inline(always)]
