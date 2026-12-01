@@ -255,7 +255,18 @@ impl OfflineAudioContext {
             suspend_time < self.length as f64 / self.sample_rate() as f64,
             "InvalidStateError: suspendTime cannot be greater than or equal to the total render duration"
         );
-        (suspend_time * self.base.sample_rate() as f64 / RENDER_QUANTUM_SIZE as f64).ceil() as usize
+        // A frame's own time, `frame / sample_rate`, multiplies back a hair
+        // over the frame, which `ceil` would round up a whole quantum; within
+        // a millionth of a frame it is that frame. Any other time still rounds
+        // up to the next quantum, as the spec has it.
+        let frame = suspend_time * self.base.sample_rate() as f64;
+        let whole = frame.round();
+        let frame = if (frame - whole).abs() < 1e-6 {
+            whole
+        } else {
+            frame
+        };
+        (frame / RENDER_QUANTUM_SIZE as f64).ceil() as usize
     }
 
     /// Schedules a suspension of the time progression in the audio context at the specified time
@@ -465,6 +476,21 @@ mod tests {
         let mut renderer = context.renderer.lock().unwrap().take().unwrap().renderer;
         renderer.render(&mut [0.; 256]);
         assert_eq!(context.current_time(), 128. / 48000.);
+    }
+
+    #[test]
+    fn test_suspend_on_a_quantum_boundary_lands_on_it() {
+        for sample_rate in [44_100., 48_000., 96_000.] {
+            let context = OfflineAudioContext::new(1, 1 << 22, sample_rate);
+            for quantum in 1..(1 << 22) / RENDER_QUANTUM_SIZE {
+                let frame = quantum * RENDER_QUANTUM_SIZE;
+                let time = frame as f64 / sample_rate as f64;
+                assert_eq!(context.calculate_suspend_frame(time), quantum);
+                // A time past the boundary, by part of a frame, rounds up
+                let later = (frame as f64 + 0.01) / sample_rate as f64;
+                assert_eq!(context.calculate_suspend_frame(later), quantum + 1);
+            }
+        }
     }
 
     #[test]
