@@ -20,6 +20,11 @@ pub(crate) const RENDER_QUANTUM_SIZE: usize = 128;
 /// Maximum number of channels for audio processing
 pub const MAX_CHANNELS: usize = 32;
 
+// Counts allocations, so `alloc_counter::deny_alloc` in a test fails on one.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: alloc_counter::AllocCounterSystem = alloc_counter::AllocCounterSystem;
+
 mod buffer;
 pub use buffer::*;
 
@@ -262,6 +267,12 @@ mod tests {
     use float_eq::assert_float_eq;
 
     use super::*;
+
+    #[test]
+    #[should_panic = "allocations: 1"]
+    fn test_deny_alloc_counts_allocations() {
+        alloc_counter::deny_alloc(|| std::mem::forget(Box::new(0)));
+    }
 
     #[test]
     fn test_atomic_f64() {
