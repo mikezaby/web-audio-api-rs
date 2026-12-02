@@ -791,6 +791,11 @@ struct BiquadFilterRenderer {
     xy: ArrayVec<[f64; 4], MAX_CHANNELS>,
 }
 
+/// The state under which a filter with silent input has rung out: -200 dB, far under a 24-bit
+/// sample's floor. Waiting for the f64 state to underflow takes seconds after a hit, and
+/// minutes for a resonant filter.
+const TAIL_FLOOR: f64 = 1e-10;
+
 impl AudioProcessor for BiquadFilterRenderer {
     fn process(
         &mut self,
@@ -805,19 +810,19 @@ impl AudioProcessor for BiquadFilterRenderer {
         let sample_rate = scope.sample_rate;
 
         // handle tail time
+        //
+        // [spec] Since this is an IIR filter, the filter produces non-zero input forever, but
+        // in practice, this can be limited after some finite time where the output is
+        // sufficiently close to zero.
         if input.is_silent() {
-            let mut ended = true;
-
-            if self
+            let ended = self
                 .xy
                 .iter()
-                .any(|v| v.iter().copied().any(f64::is_normal))
-            {
-                ended = false;
-            }
+                .all(|v| v.iter().all(|state| state.abs() < TAIL_FLOOR));
 
-            // input is silent and filter history is clean
+            // input is silent and filter history has rung out
             if ended {
+                self.xy.iter_mut().for_each(|v| *v = [0.; 4]);
                 output.make_silent();
                 return false;
             }
@@ -976,6 +981,7 @@ mod tests {
     use float_eq::assert_float_eq;
 
     use crate::context::{BaseAudioContext, OfflineAudioContext};
+    use crate::node::AudioScheduledSourceNode;
 
     use super::*;
 
@@ -991,6 +997,38 @@ mod tests {
         // -100 cents is 1 semi tone below
         let res = get_computed_freq(a, -100.);
         assert_float_eq!(res, g_sharp, abs <= 0.01);
+    }
+
+    #[test]
+    fn test_tail_ends_once_the_state_rings_out() {
+        // a bandpass at Q 100 rings about 0.74 s down to 1e-10, and more than 3 s down to
+        // the f64 underflow
+        let sample_rate = 48_000.;
+        let length = 2 * 48_000;
+        let mut context = OfflineAudioContext::new(1, length, sample_rate);
+
+        let mut impulse = context.create_buffer(1, 1, sample_rate);
+        impulse.copy_to_channel(&[1.], 0);
+        let mut src = context.create_buffer_source();
+        src.set_buffer(impulse);
+
+        let mut filter = context.create_biquad_filter();
+        filter.set_type(BiquadFilterType::Bandpass);
+        filter.frequency().set_value(1000.);
+        filter.q().set_value(100.);
+
+        src.connect(&filter);
+        filter.connect(&context.destination());
+        src.start();
+
+        let output = context.start_rendering_sync();
+        let channel = output.get_channel_data(0);
+
+        let last = channel.iter().rposition(|&v| v != 0.).unwrap();
+        assert!(last < length / 2, "rings until frame {last}");
+        // and not before the floor
+        assert!(channel[last - 128..=last].iter().all(|v| v.abs() < 1e-9));
+        assert!(channel[last - 128..=last].iter().any(|v| v.abs() > 1e-12));
     }
 
     #[test]
