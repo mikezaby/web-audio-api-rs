@@ -2,7 +2,7 @@
 
 use std::any::Any;
 use std::slice::{Iter, IterMut};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arrayvec::ArrayVec;
@@ -14,7 +14,7 @@ use crate::node::{
 use crate::render::{
     AudioParamValues, AudioProcessor, AudioRenderQuantum, AudioWorkletGlobalScope,
 };
-use crate::{assert_valid_time_value, AtomicF32, RENDER_QUANTUM_SIZE};
+use crate::{assert_valid_time_value, RENDER_QUANTUM_SIZE};
 
 /// For SetTargetAtTime event, that theoretically cannot end, if the diff between
 /// the current value and the target is below this threshold, the value is set
@@ -294,6 +294,75 @@ impl std::fmt::Debug for AudioParam {
     }
 }
 
+/// The `[[current value]]` slot, shared by an `AudioParam`'s clones and its processor, and the
+/// number of `value` sets on their way to the processor.
+///
+/// The spec's setter assigns `[[current value]]` at once, and the rendering loop sets it to the
+/// value each render quantum starts from. The render thread runs alongside the control thread,
+/// so a quantum rendered before a set reached it would put the old value back, and a read
+/// right after a set could return it. The render thread's value is stored only while no set is
+/// on its way.
+struct CurrentValue {
+    /// The value's bits in the low half, the sets the processor has yet to receive in the high
+    state: AtomicU64,
+}
+
+impl std::fmt::Debug for CurrentValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_fmt(format_args!("{}", self.load()))
+    }
+}
+
+impl CurrentValue {
+    const ONE_SET: u64 = 1 << 32;
+
+    fn new(value: f32) -> Self {
+        Self {
+            state: AtomicU64::new(u64::from(value.to_bits())),
+        }
+    }
+
+    fn load(&self) -> f32 {
+        f32::from_bits(self.state.load(Ordering::Acquire) as u32)
+    }
+
+    /// A set on the control thread, which the processor receives later
+    fn set(&self, value: f32) {
+        let _ = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                Some(
+                    (state & !u64::from(u32::MAX)).wrapping_add(Self::ONE_SET)
+                        | u64::from(value.to_bits()),
+                )
+            });
+    }
+
+    /// The processor received a set
+    fn received(&self) {
+        let _ = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                state.checked_sub(Self::ONE_SET)
+            });
+    }
+
+    /// The render thread's value, unless a set is on its way: one load and one swap, so the
+    /// render thread never waits
+    fn publish(&self, value: f32) {
+        let state = self.state.load(Ordering::Acquire);
+        if state < Self::ONE_SET {
+            // a set made since the load keeps its value
+            let _ = self.state.compare_exchange(
+                state,
+                u64::from(value.to_bits()),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+}
+
 // helper struct to attach / detach to context (for borrow reasons)
 #[derive(Debug, Clone)]
 pub(crate) struct AudioParamInner {
@@ -302,7 +371,7 @@ pub(crate) struct AudioParamInner {
     max_value: f32,                              // immutable
     automation_rate_constrained: bool,           // effectively immutable
     automation_rate: Arc<Mutex<AutomationRate>>, // shared with clones
-    current_value: Arc<AtomicF32>,               // shared with clones and with render thread
+    current_value: Arc<CurrentValue>,            // shared with clones and with render thread
 }
 
 impl AudioNode for AudioParam {
@@ -394,7 +463,7 @@ impl AudioParam {
     //      test_exponential_ramp_a_rate_multiple_blocks
     //      test_exponential_ramp_k_rate_multiple_blocks
     pub fn value(&self) -> f32 {
-        self.raw_parts.current_value.load(Ordering::Acquire)
+        self.raw_parts.current_value.load()
     }
 
     /// Set the value of the `AudioParam`.
@@ -416,9 +485,7 @@ impl AudioParam {
         assert_is_finite(value);
         // current_value should always be clamped
         let clamped = value.clamp(self.raw_parts.min_value, self.raw_parts.max_value);
-        self.raw_parts
-            .current_value
-            .store(clamped, Ordering::Release);
+        self.raw_parts.current_value.set(clamped);
 
         // this event is meant to update param intrinsic value before any calculation
         // is done, will behave as SetValueAtTime with `time == block_timestamp`
@@ -684,7 +751,7 @@ pub(crate) struct AudioParamProcessor {
     max_value: f32,     // immutable
     intrinsic_value: f32,
     automation_rate: AutomationRate,
-    current_value: Arc<AtomicF32>,
+    current_value: Arc<CurrentValue>,
     event_timeline: AudioParamEventTimeline,
     last_event: Option<AudioParamEvent>,
     buffer: ArrayVec<f32, RENDER_QUANTUM_SIZE>,
@@ -718,7 +785,7 @@ impl AudioProcessor for AudioParamProcessor {
             && input.is_silent()
             && self.buffer.len() == 1
             && self.buffer[0].to_bits() == self.intrinsic_value.to_bits()
-            && self.current_value.load(Ordering::Relaxed).to_bits()
+            && self.current_value.load().to_bits()
                 == self
                     .intrinsic_value
                     .clamp(self.min_value, self.max_value)
@@ -846,6 +913,11 @@ impl AudioParamProcessor {
     }
 
     fn handle_incoming_event(&mut self, event: AudioParamEvent) {
+        // only the `value` setter sends a SetValue
+        if event.event_type == AudioParamEventType::SetValue {
+            self.current_value.received();
+        }
+
         // cf. https://www.w3.org/TR/webaudio/#computation-of-value
         // 1. paramIntrinsicValue will be calculated at each time, which is either the
         // value set directly to the value attribute, or, if there are any automation
@@ -1622,7 +1694,7 @@ impl AudioParamProcessor {
         // Set [[current value]] to the value of paramIntrinsicValue at the
         // beginning of this render quantum.
         let clamped = self.intrinsic_value.clamp(self.min_value, self.max_value);
-        self.current_value.store(clamped, Ordering::Release);
+        self.current_value.publish(clamped);
 
         // clear the buffer for this block
         self.buffer.clear();
@@ -1704,7 +1776,7 @@ pub(crate) fn audio_param_pair(
         "InvalidStateError - AudioParam defaultValue should be <= maxValue"
     );
 
-    let current_value = Arc::new(AtomicF32::new(default_value));
+    let current_value = Arc::new(CurrentValue::new(default_value));
 
     let param = AudioParam {
         registration: registration.into(),
@@ -1745,6 +1817,7 @@ mod tests {
 
     use crate::context::{BaseAudioContext, OfflineAudioContext};
     use crate::render::Alloc;
+    use crate::AtomicF32;
 
     use super::*;
 
@@ -1895,6 +1968,36 @@ mod tests {
             assert_float_eq!(param.value(), 1., abs_all <= 0.);
             assert_float_eq!(vs, &[2.; 10][..], abs_all <= 0.);
         }
+    }
+
+    #[test]
+    fn test_value_reads_a_set_the_render_thread_has_not_received() {
+        let context = OfflineAudioContext::new(1, 1, 48000.);
+        let opts = AudioParamDescriptor {
+            name: String::new(),
+            automation_rate: AutomationRate::A,
+            default_value: 0.,
+            min_value: -10.,
+            max_value: 10.,
+        };
+        let (param, mut render) = audio_param_pair(opts, context.mock_registration());
+
+        // a quantum renders while two sets are on their way
+        let first = param.set_value_raw(2.);
+        let second = param.set_value_raw(3.);
+        render.compute_intrinsic_values(0., 1., 10);
+        assert_float_eq!(param.value(), 3., abs <= 0.);
+
+        render.handle_incoming_event(first);
+        render.compute_intrinsic_values(10., 1., 10);
+        assert_float_eq!(param.value(), 3., abs <= 0.);
+
+        // once both arrived, the render thread's value is read again
+        render.handle_incoming_event(second);
+        render.handle_incoming_event(param.linear_ramp_to_value_at_time_raw(5., 30.));
+        render.compute_intrinsic_values(20., 1., 10);
+        render.compute_intrinsic_values(30., 1., 10);
+        assert_float_eq!(param.value(), 5., abs <= 0.);
     }
 
     #[test]

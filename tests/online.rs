@@ -385,3 +385,28 @@ fn test_control_messages_do_not_block_while_suspended() {
         "control messages blocked while the render callback was suspended"
     );
 }
+
+#[test]
+fn test_param_value_reads_its_set_while_rendering() {
+    let options = AudioContextOptions {
+        sink_id: "none".into(),
+        ..AudioContextOptions::default()
+    };
+    let context = AudioContext::new(options);
+    let gain = context.create_gain();
+    gain.connect(&context.destination());
+    wait_until_current_time_at_least(&context, 0.01, "the context renders");
+
+    // The render thread puts its value in at the start of each quantum, and
+    // may not have received the set just made: before it waited for that
+    // set, about one read in 10,000 returned the value before it.
+    let stale = (0..200_000)
+        .filter(|&set| {
+            let value = (set % 1000) as f32;
+            gain.gain().set_value(value);
+            gain.gain().value() != value
+        })
+        .count();
+
+    assert_eq!(stale, 0, "{stale} stale reads in 200,000 sets");
+}
