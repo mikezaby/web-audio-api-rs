@@ -233,13 +233,16 @@ impl AudioProcessor for ConstantSourceRenderer {
         {
             output_channel.fill(offset[0]);
         } else {
-            // sample accurate path
-            let mut current_time = scope.current_time;
+            // sample accurate path, each frame's time from its index as the context's time
+            // is from its frame: a time summed frame by frame drifts
+            let sample_rate = scope.sample_rate as f64;
 
             output_channel
                 .iter_mut()
                 .zip(offset.iter().cycle())
-                .for_each(|(o, &value)| {
+                .enumerate()
+                .for_each(|(i, (o, &value))| {
+                    let current_time = (scope.current_frame + i as u64) as f64 / sample_rate;
                     if current_time < self.start_time || current_time >= self.stop_time {
                         *o = 0.;
                     } else {
@@ -248,8 +251,6 @@ impl AudioProcessor for ConstantSourceRenderer {
                         // copying the values to their right place.
                         *o = value;
                     }
-
-                    current_time += dt;
                 });
         }
 
@@ -338,6 +339,24 @@ mod tests {
 
         // 4th block is silence
         assert_float_eq!(channel[384..512], vec![0.; 128][..], abs_all <= 0.);
+    }
+
+    #[test]
+    fn test_start_on_a_mid_block_frame() {
+        // Frame 2400 is mid-block, and a time summed frame by frame reads it as
+        // 0.04999999999999978, before the start.
+        let sample_rate = 48000.;
+        let mut context = OfflineAudioContext::new(1, 2560, sample_rate);
+
+        let mut src = context.create_constant_source();
+        src.connect(&context.destination());
+        src.start_at(2400. / sample_rate as f64);
+
+        let buffer = context.start_rendering_sync();
+        let channel = buffer.get_channel_data(0);
+
+        assert_float_eq!(channel[2399], 0., abs <= 0.);
+        assert_float_eq!(channel[2400], 1., abs <= 0.);
     }
 
     #[test]

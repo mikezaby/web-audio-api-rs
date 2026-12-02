@@ -422,15 +422,18 @@ impl AudioProcessor for OscillatorRenderer {
         let frequency_values = params.get(&self.frequency);
         let detune_values = params.get(&self.detune);
 
-        let mut current_time = scope.current_time;
+        // Each frame's time from its index, as the context's time is from its frame: adding a
+        // frame's length each frame drifts, and a start on a frame read a hair early came a
+        // frame late.
+        let frame_time = |i: usize| (scope.current_frame + i as u64) as f64 / sample_rate;
 
         // Prevent scheduling in the past
         //
         // [spec] If 0 is passed in for this value or if the value is less than
         // currentTime, then the sound will start playing immediately
         // cf. https://webaudio.github.io/web-audio-api/#dom-audioscheduledsourcenode-start-when-when
-        if !self.started && self.start_time < current_time {
-            self.start_time = current_time;
+        if !self.started && self.start_time < scope.current_time {
+            self.start_time = scope.current_time;
         }
 
         let nyquist = sample_rate / 2.;
@@ -452,9 +455,8 @@ impl AudioProcessor for OscillatorRenderer {
                     self.phase = Self::unroll_phase(self.phase + phase_incr);
                 });
             } else {
-                channel_data.iter_mut().for_each(|output| {
-                    current_time =
-                        self.generate_sample(output, outside_nyquist, phase_incr, current_time, dt);
+                channel_data.iter_mut().enumerate().for_each(|(i, output)| {
+                    self.generate_sample(output, outside_nyquist, phase_incr, frame_time(i), dt);
                 });
             }
         } else {
@@ -487,8 +489,7 @@ impl AudioProcessor for OscillatorRenderer {
                         Self::unroll_phase(self.phase + phase_incr)
                     };
                 } else {
-                    current_time =
-                        self.generate_sample(output, outside_nyquist, phase_incr, current_time, dt);
+                    self.generate_sample(output, outside_nyquist, phase_incr, frame_time(i), dt);
                 }
             }
         }
@@ -552,10 +553,10 @@ impl OscillatorRenderer {
         phase_incr: f64,
         current_time: f64,
         dt: f64,
-    ) -> f64 {
+    ) {
         if current_time < self.start_time || current_time >= self.stop_time {
             *output = 0.;
-            return current_time + dt;
+            return;
         }
 
         // first sample to render
@@ -588,8 +589,6 @@ impl OscillatorRenderer {
         } else {
             Self::unroll_phase(self.phase + phase_incr)
         };
-
-        current_time + dt
     }
 
     #[inline]
@@ -1395,6 +1394,25 @@ mod tests {
         }
 
         assert_float_eq!(result[..], expected[..], abs_all <= 1e-5);
+    }
+
+    #[test]
+    fn osc_starts_on_the_frame_its_start_time_names() {
+        // Frame 2400 is mid-block, and a time summed frame by frame reads it as
+        // 0.04999999999999978, before the start.
+        let sample_rate = 48_000.;
+        let mut context = OfflineAudioContext::new(1, 2560, sample_rate);
+        let mut osc = context.create_oscillator();
+        osc.connect(&context.destination());
+        osc.set_type(OscillatorType::Square);
+        osc.start_at(2400. / sample_rate as f64);
+
+        let output = context.start_rendering_sync();
+        let result = output.get_channel_data(0);
+
+        assert_float_eq!(result[2399], 0., abs <= 0.);
+        // a square's first sample, at phase 0
+        assert_float_eq!(result[2400], BUILTIN_NORMALIZATION as f32, abs <= 0.);
     }
 
     #[test]

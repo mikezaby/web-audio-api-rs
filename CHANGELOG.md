@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix: `OscillatorNode` and `ConstantSourceNode` work out each frame's time from its index instead of adding a frame's length each frame, so one started on a frame in the middle of a render quantum starts on that frame, not the next
 - Fix: `OfflineAudioContext::suspend` at a render quantum's own time, `frame / sample_rate`, suspends on that quantum instead of the next one
 - Fix: AudioBufferSourceNode looping playback starting >= loopEnd
 - Fix: PannerNode cone gain was reversed for listener orientation
