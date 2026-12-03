@@ -250,17 +250,21 @@ impl EventLoop {
         // split borrows to help compiler
         let self_clone = self.clone();
 
-        std::thread::spawn(move || {
-            // This thread is dedicated to event handling, so we can block
-            for event in self_clone.event_recv.iter() {
-                let result = self_clone.handle_event(event);
-                if result.is_break() {
-                    break;
+        // Named, or it shows its starter's name (`MainThread` in Node)
+        std::thread::Builder::new()
+            .name("web-audio-event".into())
+            .spawn(move || {
+                // This thread is dedicated to event handling, so we can block
+                for event in self_clone.event_recv.iter() {
+                    let result = self_clone.handle_event(event);
+                    if result.is_break() {
+                        break;
+                    }
                 }
-            }
 
-            log::debug!("Event loop has terminated");
-        });
+                log::debug!("Event loop has terminated");
+            })
+            .expect("spawn the event thread");
     }
 
     pub fn set_handler(&self, event: EventType, callback: EventHandler) {

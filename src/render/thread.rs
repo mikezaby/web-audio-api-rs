@@ -455,6 +455,7 @@ impl RenderThread {
         let frames = output_buffer.len() / self.number_of_channels;
         // the backend may call from a new thread after a restart, so on every call
         crate::io::fast_cores::prefer();
+        name_output_thread();
 
         // Perform actual rendering
 
@@ -603,13 +604,35 @@ pub(crate) const MAX_CONTROL_MESSAGES_PER_DRAIN: usize = 256;
 // Controls the polling frequency of the garbage collector thread.
 const GARBAGE_COLLECTOR_THREAD_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// Names the backend's output thread, once per thread: it keeps the name of the thread that
+/// started it otherwise, `MainThread` in Node under JACK, and reads as the app's own main thread
+/// in a profile while it renders. The render helpers are named `web-audio-render-N` as they
+/// start. Linux keeps 15 bytes of a name; elsewhere the platforms name their audio threads.
+fn name_output_thread() {
+    #[cfg(target_os = "linux")]
+    {
+        thread_local! {
+            static NAMED: Cell<bool> = const { Cell::new(false) };
+        }
+        if !NAMED.replace(true) {
+            // SAFETY: PR_SET_NAME names the calling thread from a NUL-terminated string
+            unsafe {
+                libc::prctl(libc::PR_SET_NAME, c"web-audio-out".as_ptr(), 0, 0, 0);
+            }
+        }
+    }
+}
+
 // Poison pill that terminates the garbage collector thread.
 #[derive(Debug)]
 struct TerminateGarbageCollectorThread;
 
 // Spawns a sidecar thread of the `RenderThread` for dropping resources.
 fn spawn_garbage_collector_thread(consumer: llq::Consumer<Box<dyn Any + Send>>) {
-    let _join_handle = std::thread::spawn(move || run_garbage_collector_thread(consumer));
+    let _join_handle = std::thread::Builder::new()
+        .name("web-audio-gc".into())
+        .spawn(move || run_garbage_collector_thread(consumer))
+        .expect("spawn the garbage collector thread");
 }
 
 fn run_garbage_collector_thread(mut consumer: llq::Consumer<Box<dyn Any + Send>>) {
@@ -630,4 +653,18 @@ fn run_garbage_collector_thread(mut consumer: llq::Consumer<Box<dyn Any + Send>>
         }
     }
     log::info!("Exiting garbage collector thread");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn names_the_output_thread() {
+        let name = std::thread::spawn(|| {
+            super::name_output_thread();
+            std::fs::read_to_string("/proc/thread-self/comm").unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(name.trim(), "web-audio-out");
+    }
 }

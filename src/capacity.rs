@@ -105,27 +105,30 @@ impl AudioRenderCapacity {
         let stats = self.stats.clone();
         let mut previous = stats.snapshot();
         stats.take_peak_load();
-        std::thread::spawn(move || loop {
-            if stop_recv.recv_timeout(update_interval).is_ok() {
-                return;
-            }
+        std::thread::Builder::new()
+            .name("web-audio-load".into())
+            .spawn(move || loop {
+                if stop_recv.recv_timeout(update_interval).is_ok() {
+                    return;
+                }
 
-            let next = stats.snapshot();
-            if next.callback_count == previous.callback_count {
-                continue;
-            }
+                let next = stats.snapshot();
+                if next.callback_count == previous.callback_count {
+                    continue;
+                }
 
-            let peak_load = stats.take_peak_load();
-            let event = render_capacity_event(timestamp, previous, next, peak_load);
+                let peak_load = stats.take_peak_load();
+                let event = render_capacity_event(timestamp, previous, next, peak_load);
 
-            let send_result = base_context.send_event(EventDispatch::render_capacity(event));
-            if send_result.is_err() {
-                break;
-            };
+                let send_result = base_context.send_event(EventDispatch::render_capacity(event));
+                if send_result.is_err() {
+                    break;
+                };
 
-            previous = next;
-            timestamp = base_context.current_time();
-        });
+                previous = next;
+                timestamp = base_context.current_time();
+            })
+            .expect("spawn the render capacity thread");
     }
 
     /// Stop metric collection and analysis
