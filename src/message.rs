@@ -54,8 +54,9 @@ pub(crate) enum ControlMessage {
         sender: crossbeam_channel::Sender<Graph>,
     },
 
-    /// Start rendering with given audio graph
-    Startup { graph: Graph },
+    /// Start rendering with given audio graph, boxed: sent once, it is far larger than the
+    /// other messages (clippy's large_enum_variant)
+    Startup { graph: Box<Graph> },
 
     /// Suspend and pause audio processing
     Suspend { notify: OneshotNotify },

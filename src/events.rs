@@ -88,7 +88,7 @@ pub(crate) enum EventPayload {
     RenderCapacity(AudioRenderCapacityEvent),
     ProcessorError(ErrorEvent),
     #[cfg(feature = "diagnostics")]
-    Diagnostics(AudioContextDiagnostics),
+    Diagnostics(Box<AudioContextDiagnostics>),
     RenderTimes(AudioRenderTimes),
     Message(Box<dyn Any + Send + 'static>),
     AudioContextState(AudioContextState),
@@ -142,7 +142,7 @@ impl EventDispatch {
     pub fn diagnostics(value: AudioContextDiagnostics) -> Self {
         EventDispatch {
             type_: EventType::Diagnostics,
-            payload: EventPayload::Diagnostics(value),
+            payload: EventPayload::Diagnostics(Box::new(value)),
         }
     }
 

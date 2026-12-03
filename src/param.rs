@@ -328,23 +328,33 @@ impl CurrentValue {
 
     /// A set on the control thread, which the processor receives later
     fn set(&self, value: f32) {
-        let _ = self
-            .state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                Some(
-                    (state & !u64::from(u32::MAX)).wrapping_add(Self::ONE_SET)
-                        | u64::from(value.to_bits()),
-                )
-            });
+        self.update(|state| {
+            Some(
+                (state & !u64::from(u32::MAX)).wrapping_add(Self::ONE_SET)
+                    | u64::from(value.to_bits()),
+            )
+        });
     }
 
     /// The processor received a set
     fn received(&self) {
-        let _ = self
-            .state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                state.checked_sub(Self::ONE_SET)
-            });
+        self.update(|state| state.checked_sub(Self::ONE_SET));
+    }
+
+    /// What `fetch_update` did: `next` of the state, swapped in unless another thread changed
+    /// it meanwhile, then tried again on its value; nothing when `next` gives `None`. Written
+    /// out, as newer Rust deprecates `fetch_update` for a `try_update` that 1.88 lacks.
+    fn update(&self, next: impl Fn(u64) -> Option<u64>) {
+        let mut state = self.state.load(Ordering::Acquire);
+        while let Some(new) = next(state) {
+            match self
+                .state
+                .compare_exchange_weak(state, new, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(actual) => state = actual,
+            }
+        }
     }
 
     /// The render thread's value, unless a set is on its way: one load and one swap, so the

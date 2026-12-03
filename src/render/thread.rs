@@ -212,7 +212,8 @@ impl RenderThread {
             }
             Startup { graph } => {
                 debug_assert!(self.graph.is_none());
-                self.graph = Some(graph);
+                // the box is freed here, once, as rendering starts
+                self.graph = Some(*graph);
                 if let Some(startup_pending) = self.startup_pending.as_ref() {
                     startup_pending.store(false, Ordering::Release);
                 }

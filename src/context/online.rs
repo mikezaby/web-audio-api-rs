@@ -274,7 +274,9 @@ impl AudioContext {
         // Construct the audio Graph and hand it to the render thread
         let (node_id_producer, node_id_consumer) = llq::Queue::new().split();
         let graph = Graph::new(node_id_producer);
-        let message = ControlMessage::Startup { graph };
+        let message = ControlMessage::Startup {
+            graph: Box::new(graph),
+        };
         ctrl_msg_send.send(message).unwrap();
 
         // Set up the event loop thread that handles the events spawned by the render thread
@@ -455,7 +457,7 @@ impl AudioContext {
 
             let msg = pending_msgs.remove(0);
             match msg {
-                ControlMessage::Startup { graph } => graph,
+                ControlMessage::Startup { graph } => *graph,
                 _ => unreachable!(),
             }
         } else {
@@ -494,7 +496,9 @@ impl AudioContext {
         }
 
         // send the audio graph to the new render thread
-        let message = ControlMessage::Startup { graph };
+        let message = ControlMessage::Startup {
+            graph: Box::new(graph),
+        };
         ctrl_msg_send.send(message).unwrap();
 
         // flush the cached msgs
@@ -555,7 +559,7 @@ impl AudioContext {
 
         let callback = move |v| match v {
             EventPayload::Diagnostics(v) => {
-                callback(v);
+                callback(*v);
             }
             _ => unreachable!(),
         };
