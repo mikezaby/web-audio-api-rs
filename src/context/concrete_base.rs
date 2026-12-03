@@ -117,6 +117,8 @@ struct ConcreteBaseAudioContextInner {
     connections: Mutex<HashSet<(AudioNodeId, usize, AudioNodeId, usize)>>,
     /// Render group of the nodes registered from now on
     render_group: AtomicU32,
+    /// Render tag of the nodes registered from now on
+    render_tag: AtomicU32,
 }
 
 impl BaseAudioContext for ConcreteBaseAudioContext {
@@ -158,6 +160,7 @@ impl ConcreteBaseAudioContext {
             event_send,
             connections: Mutex::new(HashSet::new()),
             render_group: AtomicU32::new(0),
+            render_tag: AtomicU32::new(0),
         };
         let base = Self {
             inner: Arc::new(base_inner),
@@ -259,6 +262,7 @@ impl ConcreteBaseAudioContext {
             outputs: node.number_of_outputs(),
             channel_config: node.channel_config().inner(),
             render_group: self.inner.render_group.load(Ordering::Relaxed),
+            render_tag: self.inner.render_tag.load(Ordering::Relaxed),
         };
 
         // if this is the AudioListener or its params, do not add it to the graph just yet
@@ -413,6 +417,10 @@ impl ConcreteBaseAudioContext {
 
     pub(super) fn set_render_group(&self, group: u32) {
         self.inner.render_group.store(group, Ordering::Relaxed);
+    }
+
+    pub(super) fn set_render_tag(&self, tag: u32) {
+        self.inner.render_tag.store(tag, Ordering::Relaxed);
     }
 
     /// Render groups on `threads` threads, the render thread included

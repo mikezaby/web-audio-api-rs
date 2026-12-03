@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 #[cfg(feature = "diagnostics")]
 use crate::context::AudioBackendDiagnostics;
-use crate::context::AudioNodeId;
+use crate::context::{AudioNodeId, AudioNodeRenderTime};
 use crate::node::{ChannelConfigInner, ChannelCountMode, ChannelInterpretation};
 use crate::render::graph::workers::Workers;
 use crate::render::graph::Graph;
@@ -24,6 +24,7 @@ pub(crate) enum ControlMessage {
         outputs: usize,
         channel_config: ChannelConfigInner,
         render_group: u32,
+        render_tag: u32,
     },
 
     /// Connect a node to another in the audio graph
@@ -92,6 +93,12 @@ pub(crate) enum ControlMessage {
 
     /// Render groups on helper threads too, or on the render thread alone with `None`
     SetRenderWorkers { workers: Option<Box<Workers>> },
+
+    /// Time the rendering of every node from now on, or stop
+    SetRenderTiming { on: bool },
+
+    /// Move the render times into `nodes`, allocated here so the render thread does not
+    ReadRenderTimes { nodes: Vec<AudioNodeRenderTime> },
 }
 
 /// Helper object to emit single notification

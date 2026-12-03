@@ -32,6 +32,8 @@ pub(crate) struct NodeCollection {
     /// render passes a sleeping node without touching its memory. Render threads share the
     /// collection, and each sets the flags of the nodes of the groups it renders.
     asleep: Vec<AtomicBool>,
+    /// Whether a render times each node. Changes only between render quanta.
+    timing: bool,
 }
 
 impl NodeCollection {
@@ -39,6 +41,7 @@ impl NodeCollection {
         let mut instance = Self {
             nodes: Vec::with_capacity(64),
             asleep: Vec::with_capacity(64),
+            timing: false,
         };
         instance.ensure_capacity(64);
         instance
@@ -112,6 +115,15 @@ impl NodeCollection {
             .iter_mut()
             .enumerate()
             .filter_map(|(i, v)| v.as_mut().map(|m| (AudioNodeId(i as u64), m)))
+    }
+
+    #[inline(always)]
+    pub fn timing(&self) -> bool {
+        self.timing
+    }
+
+    pub fn set_timing(&mut self, on: bool) {
+        self.timing = on;
     }
 
     /// Upper bound of the node ids, for state indexed by id

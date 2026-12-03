@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "diagnostics")]
 use crate::context::{AudioBackendDiagnostics, AudioContextDiagnostics};
-use crate::context::{AudioContextState, BaseAudioContext, ConcreteBaseAudioContext};
-#[cfg(feature = "diagnostics")]
-use crate::events::EventPayload;
-use crate::events::{EventDispatch, EventHandler, EventLoop, EventType};
+use crate::context::{
+    AudioContextState, AudioRenderTimes, BaseAudioContext, ConcreteBaseAudioContext,
+};
+use crate::events::{EventDispatch, EventHandler, EventLoop, EventPayload, EventType};
 use crate::io::{self, AudioBackendManager, ControlThreadInit, NoneBackend, RenderThreadInit};
 use crate::media_devices::{enumerate_devices_sync, MediaDeviceInfoKind};
 use crate::media_streams::{MediaStream, MediaStreamTrack};
@@ -372,6 +372,43 @@ impl AudioContext {
     #[must_use]
     pub fn playback_stats(&self) -> AudioPlaybackStats {
         self.playback_stats.clone()
+    }
+
+    /// Time the rendering of every node from now on, or stop (non-standard)
+    ///
+    /// Off by default. While on, each node that renders costs two reads of the clock a render
+    /// quantum. The times start from zero when timing starts; read them with
+    /// [`Self::read_render_times`], which names each node's render group and render tag
+    /// ([`BaseAudioContext::set_render_tag`]).
+    pub fn set_render_timing(&self, on: bool) {
+        self.base()
+            .send_control_msg(ControlMessage::SetRenderTiming { on });
+    }
+
+    /// Read how long each node took to render since the last read, and count anew (non-standard)
+    ///
+    /// Only nodes that rendered are listed, `capacity` of them at most: the others are counted in
+    /// [`AudioRenderTimes::missed`]. The list is allocated here, so the render thread allocates
+    /// nothing. The callback runs once, on the event loop thread.
+    ///
+    /// One read at a time: a second call before the first one's answer takes over its callback.
+    pub fn read_render_times<F: FnOnce(AudioRenderTimes) + Send + 'static>(
+        &self,
+        capacity: usize,
+        callback: F,
+    ) {
+        let callback = move |payload| match payload {
+            EventPayload::RenderTimes(times) => callback(times),
+            _ => unreachable!(),
+        };
+        self.base().set_event_handler(
+            EventType::RenderTimes,
+            EventHandler::Once(Box::new(callback)),
+        );
+        self.base()
+            .send_control_msg(ControlMessage::ReadRenderTimes {
+                nodes: Vec::with_capacity(capacity),
+            });
     }
 
     /// Update the current audio output device.

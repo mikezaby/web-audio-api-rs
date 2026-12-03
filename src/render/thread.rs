@@ -17,7 +17,8 @@ use crate::buffer::AudioBuffer;
 #[cfg(feature = "diagnostics")]
 use crate::context::{AudioContextDiagnostics, AudioRenderThreadDiagnostics};
 use crate::context::{
-    AudioContextState, AudioNodeId, OfflineAudioContext, OfflineAudioContextCallback,
+    AudioContextState, AudioNodeId, AudioRenderTimes, OfflineAudioContext,
+    OfflineAudioContextCallback,
 };
 use crate::events::{EventDispatch, EventLoop};
 use crate::message::{ControlMessage, ControlReceiver};
@@ -162,6 +163,7 @@ impl RenderThread {
                 outputs,
                 channel_config,
                 render_group,
+                render_tag,
             } => {
                 self.graph.as_mut().unwrap().add_node(
                     node_id,
@@ -171,6 +173,7 @@ impl RenderThread {
                     outputs,
                     channel_config,
                     render_group,
+                    render_tag,
                 );
             }
             ConnectNode {
@@ -214,6 +217,19 @@ impl RenderThread {
                     startup_pending.store(false, Ordering::Release);
                 }
                 self.set_state(AudioContextState::Running);
+            }
+            SetRenderTiming { on } => {
+                self.graph.as_mut().unwrap().set_render_timing(on);
+            }
+            ReadRenderTimes { mut nodes } => {
+                let missed = self.graph.as_mut().unwrap().read_render_times(&mut nodes);
+                // sending could fail if the channel is saturated or the main thread is shutting down
+                let _ = self
+                    .event_sender
+                    .try_send(EventDispatch::render_times(AudioRenderTimes {
+                        nodes,
+                        missed,
+                    }));
             }
             SetRenderWorkers { workers } => {
                 // ponytail: replacing helpers while rendering joins the old ones on this thread

@@ -8,10 +8,11 @@ pub(crate) mod workers;
 use std::any::Any;
 use std::cell::RefCell;
 use std::panic::{self, AssertUnwindSafe};
+use std::time::{Duration, Instant};
 
-use crate::context::AudioNodeId;
 #[cfg(feature = "diagnostics")]
 use crate::context::{AudioGraphDiagnostics, AudioGraphEdgeDiagnostics, AudioNodeDiagnostics};
+use crate::context::{AudioNodeId, AudioNodeRenderTime};
 use smallvec::{smallvec, SmallVec};
 
 use super::node_collection::AudioNodeIdSet;
@@ -70,8 +71,28 @@ pub struct Node {
     cycle_breaker: bool,
     /// Render group the node was registered in
     render_group: u32,
+    /// Render tag the node was registered with
+    render_tag: u32,
     /// Buffer pool of its render group
     alloc: Alloc,
+    /// Its render time since the last read, counted while the graph times its nodes
+    time: RenderTime,
+}
+
+/// The render time of a node since the last read
+#[derive(Clone, Copy, Debug, Default)]
+struct RenderTime {
+    total: Duration,
+    worst: Duration,
+    quanta: u32,
+}
+
+impl RenderTime {
+    fn add(&mut self, elapsed: Duration) {
+        self.total += elapsed;
+        self.worst = self.worst.max(elapsed);
+        self.quanta += 1;
+    }
 }
 
 impl std::fmt::Debug for Node {
@@ -84,6 +105,7 @@ impl std::fmt::Debug for Node {
             .field("control_handle_dropped", &self.control_handle_dropped)
             .field("cycle_breaker", &self.cycle_breaker)
             .field("render_group", &self.render_group)
+            .field("render_tag", &self.render_tag)
             .finish_non_exhaustive()
     }
 }
@@ -260,6 +282,46 @@ impl Graph {
         self.workers = workers;
     }
 
+    /// Time the rendering of every node from now on, or stop; times start from zero when it starts
+    pub fn set_render_timing(&mut self, on: bool) {
+        if on && !self.nodes.timing() {
+            for node in self.nodes.values_mut() {
+                node.get_mut().time = RenderTime::default();
+            }
+        }
+        self.nodes.set_timing(on);
+    }
+
+    /// Move the render times of the nodes that rendered into `times`, as far as its capacity
+    /// goes, and start counting anew; returns how many found no room
+    ///
+    /// Allocates nothing: `times` comes with its capacity from the control thread.
+    // ponytail: a node removed before the read takes its time with it; keep it per tag if ended
+    // sources (one-shot buffer players) turn out to matter
+    pub fn read_render_times(&mut self, times: &mut Vec<AudioNodeRenderTime>) -> usize {
+        let mut missed = 0;
+        for (id, node) in self.nodes.iter_mut() {
+            let node = node.get_mut();
+            let time = std::mem::take(&mut node.time);
+            if time.quanta == 0 {
+                continue;
+            }
+            if times.len() == times.capacity() {
+                missed += 1;
+                continue;
+            }
+            times.push(AudioNodeRenderTime {
+                id: id.0,
+                render_group: node.render_group,
+                render_tag: node.render_tag,
+                total: time.total,
+                worst: time.worst,
+                quanta: time.quanta,
+            });
+        }
+        missed
+    }
+
     #[cfg(feature = "diagnostics")]
     pub fn diagnostics(&self) -> AudioGraphDiagnostics {
         let mut edge_count = 0;
@@ -338,6 +400,7 @@ impl Graph {
         number_of_outputs: usize,
         channel_config: ChannelConfigInner,
         render_group: u32,
+        render_tag: u32,
     ) {
         // todo: pre-allocate the buffers on the control thread
 
@@ -372,7 +435,9 @@ impl Graph {
                 has_inputs_connected: false,
                 cycle_breaker: false,
                 render_group,
+                render_tag,
                 alloc,
+                time: RenderTime::default(),
             }),
         );
 
@@ -720,11 +785,11 @@ impl Graph {
         }
 
         if self.plan.groups.is_empty() {
-            // process every node, in topological sorted order
-            for &index in &self.ordered {
-                if Self::render_node::<false>(&self.nodes, &[], index, scope) {
-                    self.dropped.push(index);
-                }
+            // the flag is read once a quantum, so a render without timing runs the untimed code
+            if self.nodes.timing() {
+                self.render_ordered::<true>(scope);
+            } else {
+                self.render_ordered::<false>(scope);
             }
         } else {
             self.render_groups(scope);
@@ -736,6 +801,15 @@ impl Graph {
 
         // Return the output buffer of destination node
         &self.nodes.get_unchecked_mut(AudioNodeId(0)).outputs[0]
+    }
+
+    /// Process every node, in topological sorted order
+    fn render_ordered<const TIMED: bool>(&mut self, scope: &AudioWorkletGlobalScope) {
+        for &index in &self.ordered {
+            if Self::render_node::<false, TIMED>(&self.nodes, &[], index, scope) {
+                self.dropped.push(index);
+            }
+        }
     }
 
     /// Render every group in dependency order, then collect the nodes that ended
@@ -780,9 +854,18 @@ impl Graph {
         }
         // SAFETY: only the thread working on this group touches its drop list
         let dropped = unsafe { group.dropped.get() };
-        for &index in &group.ordered {
-            if Self::render_node::<true>(nodes, &plan.mailboxes, index, scope) {
-                dropped.push(index);
+        let mailboxes = &plan.mailboxes;
+        if nodes.timing() {
+            for &index in &group.ordered {
+                if Self::render_node::<true, true>(nodes, mailboxes, index, scope) {
+                    dropped.push(index);
+                }
+            }
+        } else {
+            for &index in &group.ordered {
+                if Self::render_node::<true, false>(nodes, mailboxes, index, scope) {
+                    dropped.push(index);
+                }
             }
         }
     }
@@ -791,9 +874,9 @@ impl Graph {
     ///
     /// Returns true when the node reached the end of its life, the caller removes it. Without
     /// `GROUPED`, mailboxes and render groups are not looked at, which keeps the path without
-    /// groups as it was.
+    /// groups as it was. Without `TIMED` the clock is not read, nor the node's time touched.
     #[inline(always)]
-    fn render_node<const GROUPED: bool>(
+    fn render_node<const GROUPED: bool, const TIMED: bool>(
         nodes: &NodeCollection,
         mailboxes: &[SyncCell<Mailbox>],
         index: AudioNodeId,
@@ -802,6 +885,8 @@ impl Graph {
         if nodes.is_asleep(index) {
             return false;
         }
+
+        let start = TIMED.then(Instant::now);
 
         // acquire a mutable borrow of the current processing node
         let mut node = nodes.get_unchecked(index).borrow_mut();
@@ -856,6 +941,10 @@ impl Graph {
                     output_node.inputs[edge.other_index].add(signal, channel_config);
                 }
             });
+
+        if let Some(start) = start {
+            node.time.add(start.elapsed());
+        }
 
         let can_free = !success || node.can_free(tail_time);
 
@@ -983,7 +1072,7 @@ mod tests {
     fn add_node(graph: &mut Graph, id: u64, node: Box<dyn AudioProcessor>) {
         let id = AudioNodeId(id);
         let reclaim_id = llq::Node::new(id);
-        graph.add_node(id, reclaim_id, node, 1, 1, config(), 0);
+        graph.add_node(id, reclaim_id, node, 1, 1, config(), 0, 0);
     }
 
     fn add_edge(graph: &mut Graph, from: u64, to: u64) {
@@ -1394,7 +1483,7 @@ mod tests {
     fn add_grouped_node(graph: &mut Graph, id: u64, group: u32) {
         let id = AudioNodeId(id);
         let node = Box::new(TestNode { tail_time: true });
-        graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group);
+        graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group, 0);
     }
 
     /// Render group id each node renders in, after merging
@@ -1431,7 +1520,7 @@ mod tests {
         for (id, group) in [(0, 0), (1, 1), (2, 1), (3, 2), (4, 2)] {
             let node = Box::new(LogNode(std::sync::Arc::clone(&log)));
             let id = AudioNodeId(id);
-            graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group);
+            graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group, 0);
         }
         add_edge(&mut graph, 1, 2);
         add_edge(&mut graph, 2, 0);
@@ -1609,7 +1698,7 @@ mod tests {
         ];
         for (id, group, node) in nodes {
             let id = AudioNodeId(id);
-            graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group);
+            graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group, 0);
         }
         add_edge(&mut graph, 2, 1);
         add_edge(&mut graph, 1, 0);
@@ -1650,7 +1739,7 @@ mod tests {
         ];
         for (id, group, node) in nodes {
             let id = AudioNodeId(id);
-            graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group);
+            graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group, 0);
         }
         // groups 1 and 2 merge (1 -> 2 -> 1), and feed group 0 through a mailbox
         add_edge(&mut graph, 1, 2);
@@ -1704,7 +1793,7 @@ mod tests {
         ];
         for (id, group, node) in nodes {
             let id = AudioNodeId(id);
-            graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group);
+            graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group, 0);
         }
         add_edge(&mut graph, 1, 0);
         add_edge(&mut graph, 2, 0);
@@ -1838,7 +1927,7 @@ mod tests {
         ];
         for (id, group, node) in nodes {
             let id = AudioNodeId(id);
-            graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group);
+            graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), group, 0);
         }
         add_edge(&mut graph, 1, 0);
         add_audioparam(&mut graph, 2, 1);
@@ -1886,7 +1975,16 @@ mod tests {
         assert_eq!(calls(), 1);
 
         let id = AudioNodeId(3);
-        graph.add_node(id, llq::Node::new(id), Box::new(OneNode), 1, 1, config(), 2);
+        graph.add_node(
+            id,
+            llq::Node::new(id),
+            Box::new(OneNode),
+            1,
+            1,
+            config(),
+            2,
+            0,
+        );
         add_edge(&mut graph, 3, 2);
         graph.render(&scope);
         graph.render(&scope);
@@ -1953,7 +2051,16 @@ mod tests {
     fn add_node_in(graph: &mut Graph, id: u64, render_group: u32) {
         let id = AudioNodeId(id);
         let node = Box::new(TestNode { tail_time: true });
-        graph.add_node(id, llq::Node::new(id), node, 1, 1, config(), render_group);
+        graph.add_node(
+            id,
+            llq::Node::new(id),
+            node,
+            1,
+            1,
+            config(),
+            render_group,
+            0,
+        );
     }
 
     /// Every node in the order once, every edge along it, and the plan what a rebuild from
@@ -2135,5 +2242,59 @@ mod tests {
                 periods[periods.len() - 1],
             );
         }
+    }
+
+    /// A destination and a source of render tag 7 feeding it
+    fn timed_graph() -> Graph {
+        let mut graph = Graph::new(llq::Queue::new().split().0);
+        add_node(&mut graph, 0, Box::new(TestNode { tail_time: true }));
+        let source = AudioNodeId(2);
+        let node = Box::new(TestNode { tail_time: true });
+        graph.add_node(source, llq::Node::new(source), node, 1, 1, config(), 0, 7);
+        add_edge(&mut graph, 2, 0);
+        graph
+    }
+
+    #[test]
+    fn nodes_are_timed_only_while_timing_is_on() {
+        let mut graph = timed_graph();
+        let mut times = Vec::with_capacity(8);
+
+        graph.render(&test_scope());
+        assert_eq!(graph.read_render_times(&mut times), 0);
+        assert!(times.is_empty());
+
+        graph.set_render_timing(true);
+        graph.render(&test_scope());
+        graph.render(&test_scope());
+        assert_eq!(graph.read_render_times(&mut times), 0);
+        let source = times.iter().find(|time| time.id == 2).unwrap();
+        assert_eq!(source.render_tag, 7);
+        assert_eq!(source.quanta, 2);
+        assert!(source.worst <= source.total);
+
+        // a read counts anew
+        times.clear();
+        graph.read_render_times(&mut times);
+        assert!(times.is_empty());
+
+        graph.set_render_timing(false);
+        graph.render(&test_scope());
+        graph.read_render_times(&mut times);
+        assert!(times.is_empty());
+    }
+
+    #[test]
+    fn reading_render_times_allocates_nothing_and_counts_the_nodes_without_room() {
+        let mut graph = timed_graph();
+        graph.set_render_timing(true);
+        graph.render(&test_scope());
+        graph.render(&test_scope());
+
+        let mut times = Vec::with_capacity(1);
+        let missed = alloc_counter::deny_alloc(|| graph.read_render_times(&mut times));
+
+        assert_eq!(times.len(), 1);
+        assert_eq!(missed, 1);
     }
 }

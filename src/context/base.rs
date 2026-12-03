@@ -326,6 +326,18 @@ pub trait BaseAudioContext {
         self.base().set_render_group(group);
     }
 
+    /// Set the render tag of the nodes created after this call (non-standard)
+    ///
+    /// A tag is a number the caller gives meaning to, such as the part of a patch that created a
+    /// node. It changes nothing in the rendering: the render times report it, see
+    /// [`AudioContext::set_render_timing`](crate::context::AudioContext::set_render_timing).
+    /// Tag 0 is the default. A node keeps its tag for life, and its `AudioParam`s share it.
+    ///
+    /// The current tag is shared by every thread that creates nodes on this context.
+    fn set_render_tag(&self, tag: u32) {
+        self.base().set_render_tag(tag);
+    }
+
     /// Create an `AudioParam`.
     ///
     /// Call this inside the `register` closure when setting up your `AudioNode`

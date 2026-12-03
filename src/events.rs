@@ -1,7 +1,7 @@
 #[cfg(feature = "diagnostics")]
 use crate::context::AudioContextDiagnostics;
 use crate::context::ConcreteBaseAudioContext;
-use crate::context::{AudioContextState, AudioNodeId};
+use crate::context::{AudioContextState, AudioNodeId, AudioRenderTimes};
 use crate::{AudioBuffer, AudioRenderCapacityEvent};
 
 use std::any::Any;
@@ -28,6 +28,7 @@ pub(crate) enum EventType {
     ProcessorError(AudioNodeId),
     #[cfg(feature = "diagnostics")]
     Diagnostics,
+    RenderTimes,
     Message(AudioNodeId),
     Complete,
     AudioProcessing(AudioNodeId),
@@ -88,6 +89,7 @@ pub(crate) enum EventPayload {
     ProcessorError(ErrorEvent),
     #[cfg(feature = "diagnostics")]
     Diagnostics(AudioContextDiagnostics),
+    RenderTimes(AudioRenderTimes),
     Message(Box<dyn Any + Send + 'static>),
     AudioContextState(AudioContextState),
     Complete(AudioBuffer),
@@ -141,6 +143,13 @@ impl EventDispatch {
         EventDispatch {
             type_: EventType::Diagnostics,
             payload: EventPayload::Diagnostics(value),
+        }
+    }
+
+    pub fn render_times(value: AudioRenderTimes) -> Self {
+        EventDispatch {
+            type_: EventType::RenderTimes,
+            payload: EventPayload::RenderTimes(value),
         }
     }
 
