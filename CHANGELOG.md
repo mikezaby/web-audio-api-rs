@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Improved render performance: a node reads a sleeping `AudioParam`'s value from beside its sleep flag, instead of through the param's node, output and buffer. On a Cortex-A72 with 2,100 nodes, the time to render a quantum went down 7% while a song played and 11% while it was stopped
 - Fix: `AudioParam::value` right after `set_value` returns the value set. The render thread put its own value in at each render quantum, and one rendered before the set reached it put the old value back: 22 reads in 200,000 on a running context
 - Improved performance: a `BiquadFilterNode` with silent input ends its tail once every value of its state is under 1e-10 (-200 dB), instead of when its f64 state underflows: about 50 ms after a hit at a pole radius of 0.99 instead of 1.5 s, and seconds instead of minutes for a resonant filter
 - Fix: `OscillatorNode` and `ConstantSourceNode` work out each frame's time from its index instead of adding a frame's length each frame, so one started on a frame in the middle of a render quantum starts on that frame, not the next

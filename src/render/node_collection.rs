@@ -4,7 +4,7 @@ use crate::render::graph::Node;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[derive(Default)]
 pub(super) struct AudioNodeIdHasher(u64);
@@ -32,6 +32,10 @@ pub(crate) struct NodeCollection {
     /// render passes a sleeping node without touching its memory. Render threads share the
     /// collection, and each sets the flags of the nodes of the groups it renders.
     asleep: Vec<AtomicBool>,
+    /// Per node id, the first sample a sleeping node's output held as it fell asleep: a settled
+    /// param's value. Its owner reads it here, a few bytes from the flags, rather than through
+    /// the param's node, quantum, channel and buffer, each a cache miss on a small core.
+    settled: Vec<AtomicU32>,
     /// Whether a render times each node. Changes only between render quanta.
     timing: bool,
 }
@@ -41,6 +45,7 @@ impl NodeCollection {
         let mut instance = Self {
             nodes: Vec::with_capacity(64),
             asleep: Vec::with_capacity(64),
+            settled: Vec::with_capacity(64),
             timing: false,
         };
         instance.ensure_capacity(64);
@@ -59,6 +64,7 @@ impl NodeCollection {
         let len = new_len.max(self.nodes.len());
         self.nodes.resize_with(len, || None);
         self.asleep.resize_with(len, || AtomicBool::new(false));
+        self.settled.resize_with(len, || AtomicU32::new(0));
     }
 
     #[inline(always)]
@@ -74,9 +80,26 @@ impl NodeCollection {
         self.asleep[index.0 as usize].load(Ordering::Relaxed)
     }
 
+    /// Leaves the node out of the render quanta, keeping `first`, its output's first sample
     #[inline(always)]
-    pub fn sleep(&self, index: AudioNodeId) {
-        self.asleep[index.0 as usize].store(true, Ordering::Relaxed);
+    pub fn sleep(&self, index: AudioNodeId, first: f32) {
+        let index = index.0 as usize;
+        self.settled[index].store(first.to_bits(), Ordering::Relaxed);
+        self.asleep[index].store(true, Ordering::Relaxed);
+    }
+
+    /// The first sample of a sleeping node's output, as a slice of one; `None` while it renders
+    #[inline(always)]
+    pub fn settled(&self, index: AudioNodeId) -> Option<&[f32]> {
+        let index = index.0 as usize;
+        if !self.asleep[index].load(Ordering::Relaxed) {
+            return None;
+        }
+        // SAFETY: `sleep` writes the value as the node falls asleep, on the thread rendering its
+        // group, and nothing writes it again until the node renders. Its readers are its owner,
+        // rendering in the same group, and only while it sleeps, so no write happens while a
+        // slice is held. AtomicU32 has the size and alignment of f32.
+        Some(unsafe { std::slice::from_raw_parts(self.settled[index].as_ptr().cast::<f32>(), 1) })
     }
 
     /// Writes only when the node sleeps, so render threads waking their own nodes do not write

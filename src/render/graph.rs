@@ -965,7 +965,11 @@ impl Graph {
                     .iter()
                     .all(|edge| edge.other_index == usize::MAX)
             {
-                nodes.sleep(index);
+                let first = node
+                    .outputs
+                    .first()
+                    .map_or(0., |output| output.channel_data(0)[0]);
+                nodes.sleep(index, first);
             }
 
             // Reset input state

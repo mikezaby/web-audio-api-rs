@@ -46,6 +46,30 @@ fn test_offline_render() {
 }
 
 #[test]
+fn test_a_sleeping_param_is_read_at_its_value() {
+    const HALF: usize = RENDER_QUANTUM_SIZE * 4;
+    let sample_rate = 44_100.;
+    let mut context = OfflineAudioContext::new(1, HALF * 2, sample_rate);
+
+    let gain = context.create_gain();
+    gain.gain().set_value(0.25);
+    gain.connect(&context.destination());
+    let mut constant = context.create_constant_source();
+    constant.connect(&gain);
+    constant.start();
+
+    // the gain settles and sleeps in both halves, and the change wakes it in between
+    context.suspend_sync(HALF as f64 / sample_rate as f64, move |_| {
+        gain.gain().set_value(0.75);
+    });
+
+    let output = context.start_rendering_sync();
+    let samples = output.get_channel_data(0);
+    assert_float_eq!(samples[..HALF], [0.25; HALF][..], abs_all <= 0.);
+    assert_float_eq!(samples[HALF..], [0.75; HALF][..], abs_all <= 0.);
+}
+
+#[test]
 fn test_start_stop() {
     let len = RENDER_QUANTUM_SIZE * 4;
     let sample_rate = 48000.;

@@ -191,13 +191,21 @@ impl std::fmt::Debug for dyn AudioProcessor {
     }
 }
 
-struct DerefAudioRenderQuantumChannel<'a>(std::cell::Ref<'a, Node>);
+enum DerefAudioRenderQuantumChannel<'a> {
+    Node(std::cell::Ref<'a, Node>),
+    /// A sleeping param's value, kept beside its flag
+    Settled(&'a [f32]),
+}
 
 impl Deref for DerefAudioRenderQuantumChannel<'_> {
     type Target = [f32];
 
     fn deref(&self) -> &Self::Target {
-        let buffer = self.0.get_buffer();
+        let node = match self {
+            Self::Node(node) => node,
+            Self::Settled(value) => return value,
+        };
+        let buffer = node.get_buffer();
         let len = if buffer.single_valued() {
             1
         } else {
@@ -233,7 +241,11 @@ impl<'a> AudioParamValues<'a> {
     /// provide a slice of length equal to the render quantum size (default: 128)
     #[allow(clippy::missing_panics_doc)]
     pub fn get(&self, index: &AudioParamId) -> impl Deref<Target = [f32]> + '_ {
-        DerefAudioRenderQuantumChannel(self.nodes.get_unchecked(index.into()).borrow())
+        let id = AudioNodeId::from(index);
+        match self.nodes.settled(id) {
+            Some(value) => DerefAudioRenderQuantumChannel::Settled(value),
+            None => DerefAudioRenderQuantumChannel::Node(self.nodes.get_unchecked(id).borrow()),
+        }
     }
 
     /// The values of a param for this quantum, as a slice that lives for `'a`, with no borrow
@@ -244,7 +256,11 @@ impl<'a> AudioParamValues<'a> {
     /// Panics when the param node is borrowed mutably, which the render loop never does while
     /// its owner processes.
     pub(crate) fn get_unguarded(&self, index: &AudioParamId) -> &'a [f32] {
-        let node = self.nodes.get_unchecked(index.into());
+        let id = AudioNodeId::from(index);
+        if let Some(value) = self.nodes.settled(id) {
+            return value;
+        }
+        let node = self.nodes.get_unchecked(id);
         // SAFETY: a param renders before its owner, in its owner's render group (they are joined
         // by a hidden edge). Until the owner's processing ends, nothing borrows the param
         // mutably: nodes after the owner add into its input only on the same thread, once the
