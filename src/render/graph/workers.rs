@@ -1,15 +1,16 @@
 //! Helper threads that render groups alongside the render thread, in the same quantum
 //!
 //! The scheduling follows Ardour's process graph. Each quantum, the groups that depend on no other
-//! group go on a work queue. A thread that takes a group renders it, then counts down each group
-//! that depends on it and queues the ones that have all their inputs now. The render thread takes
-//! groups too, and returns once every group finished.
+//! group go on a work queue, the slowest of late first. A thread that takes a group renders it,
+//! then counts down each group that depends on it and queues the ones that have all their inputs
+//! now. The render thread takes groups too, and returns once every group finished.
 
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -66,6 +67,9 @@ pub(crate) struct Workers {
     done: (Sender<()>, Receiver<()>),
     shared: Arc<Shared>,
     handles: Vec<JoinHandle<()>>,
+    /// The groups that wait for no other group, in the order they were queued last quantum, room
+    /// for `MAX_GROUPS` made up front
+    roots: RefCell<Vec<usize>>,
     /// Set for real-time helpers until they took the render thread's priority
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     match_render_thread: AtomicBool,
@@ -136,6 +140,7 @@ impl Workers {
             done,
             shared,
             handles,
+            roots: RefCell::new(Vec::with_capacity(MAX_GROUPS)),
             match_render_thread: AtomicBool::new(real_time.is_some()),
         }
     }
@@ -218,12 +223,9 @@ impl Workers {
             .remaining
             .store(plan.groups.len(), Ordering::Relaxed);
 
-        // `order` starts with every group that depends on no other group
-        let roots = plan
-            .order
-            .iter()
-            .take_while(|&&group| plan.groups[group].dependencies == 0);
-        for &group in roots {
+        let mut roots = self.roots.borrow_mut();
+        heaviest_first(plan, &mut roots);
+        for &group in roots.iter() {
             // the queue has room for every group, so this does not block
             self.queue.send(group).unwrap();
         }
@@ -266,6 +268,34 @@ impl Drop for Workers {
     }
 }
 
+/// Reorder `roots`, the groups that depend on no other group, the slowest lately first
+///
+/// A long group taken last holds the quantum up while the other threads have nothing left to
+/// take. A group moves ahead of the one before it only when it took an eighth longer, so groups
+/// of about the same cost keep their place from quantum to quantum, and with it the caches of the
+/// core that takes them. When the plan has other such groups, they start in group order. `roots`
+/// needs room for every group, it does not grow here.
+fn heaviest_first(plan: &GroupPlan, roots: &mut Vec<usize>) {
+    // `order` starts with every group that depends on no other group
+    let ready = || {
+        plan.order
+            .iter()
+            .take_while(|&&group| plan.groups[group].dependencies == 0)
+    };
+    if roots.len() != ready().count() || ready().any(|group| !roots.contains(group)) {
+        roots.clear();
+        roots.extend(ready());
+    }
+    let cost = |group: usize| plan.cost[group].load(Ordering::Relaxed);
+    for next in 1..roots.len() {
+        let mut at = next;
+        while at > 0 && cost(roots[at]) > cost(roots[at - 1]) + cost(roots[at - 1]) / 8 {
+            roots.swap(at, at - 1);
+            at -= 1;
+        }
+    }
+}
+
 /// Render `group`, then queue each group that depends on it and has all its inputs now
 fn work(
     nodes: &NodeCollection,
@@ -278,6 +308,7 @@ fn work(
 ) {
     // A panic of a processor is caught per node, so a panic here is a bug in the scheduler. Still
     // count the group down, so the quantum completes instead of the render thread waiting forever.
+    let start = Instant::now();
     let rendered = panic::catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: a group is queued once per quantum, after every group it depends on finished
         // (`pending` counts them down with AcqRel). So this thread alone works on it, and the
@@ -287,6 +318,11 @@ fn work(
     if rendered.is_err() {
         log::error!("Render group {group} panicked");
     }
+    // Only this thread works on the group this quantum, the next quantum reads it after `done`
+    let cost = &plan.cost[group];
+    let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let last = cost.load(Ordering::Relaxed);
+    cost.store(last - last / 16 + elapsed / 16, Ordering::Relaxed);
 
     for &dependent in &plan.groups[group].dependents {
         if plan.pending[dependent].fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -383,5 +419,52 @@ fn helper_loop(
         // SAFETY: the quantum is running, see `Shared`
         let (nodes, plan) = unsafe { (&*job.nodes, &*job.plan) };
         work(nodes, plan, group, scope, queue, done, &shared.remaining);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::super::groups::Group;
+    use super::*;
+
+    /// Groups 1 to 3 wait for nothing, the destination's group 0 waits for them
+    fn plan(costs: [u64; 4]) -> GroupPlan {
+        let mut plan = GroupPlan::default();
+        plan.groups = (0..4).map(|_| Group::default()).collect();
+        plan.groups[0].dependencies = 3;
+        plan.order = vec![1, 2, 3, 0];
+        plan.cost = costs.map(AtomicU64::new).into();
+        plan
+    }
+
+    #[test]
+    fn the_slowest_ready_group_is_queued_first() {
+        let mut roots = Vec::with_capacity(MAX_GROUPS);
+        let plan = plan([9000, 500, 2000, 500]);
+        alloc_counter::deny_alloc(|| heaviest_first(&plan, &mut roots));
+        assert_eq!(roots, [2, 1, 3]);
+    }
+
+    #[test]
+    fn a_group_about_as_slow_keeps_its_place() {
+        let mut roots = Vec::with_capacity(MAX_GROUPS);
+        heaviest_first(&plan([0, 1000, 1100, 1000]), &mut roots);
+        assert_eq!(roots, [1, 2, 3]);
+
+        // the last order stands while the costs stay close
+        heaviest_first(&plan([0, 1000, 1500, 1000]), &mut roots);
+        assert_eq!(roots, [2, 1, 3]);
+        heaviest_first(&plan([0, 1100, 1000, 1000]), &mut roots);
+        assert_eq!(roots, [2, 1, 3]);
+    }
+
+    #[test]
+    fn other_ready_groups_start_in_group_order() {
+        let mut roots = Vec::with_capacity(MAX_GROUPS);
+        roots.extend([7, 5]);
+        heaviest_first(&plan([0, 1000, 1000, 1000]), &mut roots);
+        assert_eq!(roots, [1, 2, 3]);
     }
 }

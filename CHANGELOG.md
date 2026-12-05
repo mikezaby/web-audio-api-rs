@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Improved render performance: with render helpers, the render groups that wait for no other group are queued slowest first, by their render time over about the last 16 quanta. A group moves ahead of another only when it took an eighth longer, so groups of about the same cost keep their place and the caches of the core that takes them. On a Cortex-A72 with 8 groups on 3 threads, a song rendered 1.5 points more of real time while it played
 - Improved render performance: a node reads a sleeping `AudioParam`'s value from beside its sleep flag, instead of through the param's node, output and buffer. On a Cortex-A72 with 2,100 nodes, the time to render a quantum went down 7% while a song played and 11% while it was stopped
 - Fix: `AudioParam::value` right after `set_value` returns the value set. The render thread put its own value in at each render quantum, and one rendered before the set reached it put the old value back: 22 reads in 200,000 on a running context
 - Improved performance: a `BiquadFilterNode` with silent input ends its tail once every value of its state is under 1e-10 (-200 dB), instead of when its f64 state underflows: about 50 ms after a hit at a pole radius of 0.99 instead of 1.5 s, and seconds instead of minutes for a resonant filter

@@ -15,7 +15,7 @@
 //! never leaves its render group, however the groups merge now or split later.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use super::Graph;
 use crate::context::AudioNodeId;
@@ -122,6 +122,9 @@ pub(super) struct GroupPlan {
     pub mailboxes: Vec<SyncCell<Mailbox>>,
     /// Per group, the groups it still waits for in this quantum
     pub pending: Vec<AtomicUsize>,
+    /// Per group, the time it took to render, in nanoseconds, averaged over about 16 quanta.
+    /// Written by the thread that rendered it, so only while helpers render the groups.
+    pub cost: Vec<AtomicU64>,
     /// The group of each node, by node id, `usize::MAX` for none
     node_group: Vec<usize>,
     /// The group of each render group id, sorted by id
@@ -307,6 +310,7 @@ impl Graph {
         }
         plan.groups.resize_with(count, Group::default);
         plan.pending.resize_with(count, AtomicUsize::default);
+        plan.cost.resize_with(count, AtomicU64::default);
         for group in &mut plan.groups {
             group.ordered.clear();
             group.incoming.clear();
